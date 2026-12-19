@@ -20,7 +20,7 @@
 //***************************************************************************
 
 #include "stdafx.h"
-extern bool g_attributeOnly;
+extern bool g_traceEnabled;
 extern WCHAR g_testDC[256];
 // ADUC queries this independently of DSOBJECT.dwProviderFlags.
 static bool IsAdvancedViewFormat(CLIPFORMAT cf)
@@ -32,7 +32,7 @@ static bool IsAdvancedViewFormat(CLIPFORMAT cf)
 static HRESULT GetAdvancedView(const FORMATETC* format, STGMEDIUM* medium)
 {
     if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
-    // Experimental payload: a Win32 BOOL, not a C++ bool.
+    // Advanced view payload: a Win32 BOOL, not a C++ bool.
     HGLOBAL data = GlobalAlloc(GHND, sizeof(BOOL));
     if (!data) return E_OUTOFMEMORY;
     BOOL* value = static_cast<BOOL*>(GlobalLock(data));
@@ -51,7 +51,7 @@ static HRESULT GetAdvancedView(const FORMATETC* format, STGMEDIUM* medium)
 
 static void TraceFormat(LPCWSTR method, FORMATETC* f, HRESULT hr)
 {
-    if (!g_attributeOnly || !f) return;
+    if (!g_traceEnabled || !f) return;
     WCHAR name[256] = {};
     GetClipboardFormatNameW(f->cfFormat, name, 256);
     wprintf(L"%ls %ls (%u), tymed=0x%lX -> 0x%08lX\n", method, name,
@@ -90,7 +90,7 @@ STDMETHODIMP CPropSheetHost::QueryInterface(REFIID riid,
         return S_OK;
     }
 
-    if (g_attributeOnly) {
+    if (g_traceEnabled) {
         WCHAR id[48] = {};
         StringFromGUID2(riid, id, 48);
         wprintf(L"Unsupported interface %ls\n", id);
@@ -230,7 +230,7 @@ STDMETHODIMP CPropSheetHost::GetCanonicalFormatEtc(LPFORMATETC pFEIn,
 STDMETHODIMP CPropSheetHost::EnumFormatEtc(DWORD dwDirection, 
                                           IEnumFORMATETC** ppEFE)
 {
-    if (g_attributeOnly) wprintf(L"EnumFormatEtc: E_NOTIMPL\n");
+    if (g_traceEnabled) wprintf(L"EnumFormatEtc: E_NOTIMPL\n");
     return E_NOTIMPL;
 }
 
@@ -339,7 +339,7 @@ HRESULT CPropSheetHost::_GetDSDispSpecOption(FORMATETC *pFormatEtc,
                 pDispSpecOptions->dwFlags = DSDSOF_HASUSERANDSERVERINFO;
                 pDispSpecOptions->offsetServer = serverOffset;
                 wcscpy_s((LPWSTR)((LPBYTE)pDispSpecOptions + serverOffset), serverChars, g_testDC);
-                wprintf(L"Display options: explicit server %ls\n", g_testDC);
+                if (g_traceEnabled) wprintf(L"Display options: explicit server %ls\n", g_testDC);
             }
             
             // Copy the prefix string.

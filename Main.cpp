@@ -24,131 +24,66 @@
 #define MAX_ADSPATH_CHARS 2048
 
 //***************************************************************************
-//    local function prototypes
-//***************************************************************************
-
-int LocalToWideChar(LPWSTR pWide, size_t buffSize, LPCTSTR pLocal, DWORD dwChars);
-
-/***************************************************************************
-
-    _tmain()
-
-***************************************************************************/
-
 #include <shellapi.h>
 #pragma comment(lib, "shell32.lib")
+bool g_traceEnabled = false;
 bool g_attributeOnly = false;
 WCHAR g_testDC[256] = {};
 
 int _tmain(int argc, _TCHAR* argv[])
 {
-    TCHAR szTemp[MAX_ADSPATH_CHARS];
-    LPWSTR pwszADsPath = NULL;
-
-    g_attributeOnly = argc == 3 && _tcsicmp(argv[2], TEXT("/attributes")) == 0;
-    if (argc == 3 && _tcsicmp(argv[2], TEXT("/attributes-dc")) == 0) {
-        g_attributeOnly = true;
-        LPWSTR path = GetCommandLineW();
-        int count = 0;
-        LPWSTR* args = CommandLineToArgvW(path, &count);
-        if (!args || count < 2) { if (args) LocalFree(args); return 2; }
-        LPCWSTR host = _wcsnicmp(args[1], L"LDAP://", 7) == 0 ? args[1]+7 : NULL;
-        LPCWSTR end = host ? wcschr(host, L'/') : NULL;
-        if (!end || end == host || end-host >= 256 || wcscspn(host,L"=,: ") < (size_t)(end-host)) {
-            LocalFree(args);
-            wprintf(L"Use LDAP://server.example.com/DN with /attributes-dc\n");
-            return 2;
-        }
-        wcsncpy_s(g_testDC, 256, host, end-host);
-        LocalFree(args);
-    }
-    CoInitialize(NULL);
-
-    if(argc < 2)
-    {
-        
-        // Prompt the user for the ADsPath.
-        _tprintf(TEXT("Enter the ADsPath of the object to display the property sheet for:\n"));
-        _fgetts(szTemp, MAX_ADSPATH_CHARS - 1, stdin);
-
-        // Trim the last character, which is the carriage return.
-        szTemp[lstrlen(szTemp) - 1] = 0;
-    }
+    int result = 0;
+    wchar_t input[MAX_ADSPATH_CHARS] = {};
+    int count = 0;
+    LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return 2;
+    std::wstring path;
+    if (count > 1) path = args[1];
     else
     {
-        _tcsncpy_s(szTemp, ARRAYSIZE(szTemp), argv[1], MAX_ADSPATH_CHARS - 1);
+        wprintf(L"Enter ADsPath: ");
+        if (fgetws(input, MAX_ADSPATH_CHARS, stdin))
+            path.assign(input, wcscspn(input, L"\r\n"));
     }
-
-    DWORD dwChars = lstrlen(szTemp) + 1;
-    pwszADsPath = new WCHAR[dwChars];
-
-    if(pwszADsPath)
+    bool explicitServer = false;
+    for (int i = 2; i < count; ++i)
     {
-        HRESULT hr;
-        
-        HINSTANCE hInstance = NULL;
-        HWND hwndConsole = GetConsoleWindow();
-        if(hwndConsole)
+        if (!_wcsicmp(args[i], L"/debug")) g_traceEnabled = true;
+        else if (!_wcsicmp(args[i], L"/attributes")) g_attributeOnly = true;
+        else if (!_wcsicmp(args[i], L"/attributes-dc"))
         {
-            hInstance = (HINSTANCE)(LONG_PTR)GetWindowLongPtr(hwndConsole, GWLP_HINSTANCE);
+            explicitServer = true;
+            g_attributeOnly = true;
         }
-
-        CPropSheetHost *pHost = new CPropSheetHost(hInstance);
-
-        LocalToWideChar(pwszADsPath, dwChars, szTemp, dwChars);
-
-        // Hold a reference count for the CPropSheetHost object.
-        pHost->AddRef();
-
-        hr = pHost->SetObject(pwszADsPath);
-        if(FAILED(hr))
-        {
-            if (g_attributeOnly) _tprintf(TEXT("SetObject failed: 0x%08lX\n"), (unsigned long)hr);
-            goto ExitMain;
-        }
-
-        pHost->Run();
-
-        /*
-        Release the CPropSheetHost object. Other components may still hold a 
-        reference to the object, so this cannot just be deleted here. Let 
-        the object delete itself when all references are released.
-        */
-        pHost->Release();
     }
-
-ExitMain:
-    if(pwszADsPath)
+    LocalFree(args);
+    if (path.empty()) return 2;
+    if (explicitServer)
     {
-        delete pwszADsPath;
+        LPCWSTR server = !_wcsnicmp(path.c_str(), L"LDAP://", 7) ? path.c_str()+7 : NULL;
+        LPCWSTR end = server ? wcschr(server, L'/') : NULL;
+        if (!end || end == server || end-server >= 256 ||
+            wcscspn(server,L"=,: ") < (size_t)(end-server))
+        {
+            fwprintf(stderr, L"Use LDAP://server.example.com/DN with /attributes-dc\n");
+            return 2;
+        }
+        wcsncpy_s(g_testDC, 256, server, end-server);
     }
-
+    HRESULT hr = CoInitialize(NULL);
+    if (FAILED(hr)) return 3;
+    CPropSheetHost* host = new CPropSheetHost(GetModuleHandleW(NULL));
+    host->AddRef();
+    hr = host->SetObject(path.c_str());
+    if (SUCCEEDED(hr)) host->Run();
+    else
+    {
+        WCHAR msg[128] = {};
+        swprintf_s(msg, L"SetObject failed: 0x%08lX", (unsigned long)hr);
+        MessageBoxW(NULL, msg, L"PropSheetHost", MB_ICONERROR);
+        result = 4;
+    }
+    host->Release();
     CoUninitialize();
-
-    return 0;
+    return result;
 }
-
-/**************************************************************************
-
-   LocalToWideChar()
-   
-**************************************************************************/
-
-int LocalToWideChar(LPWSTR pWide, size_t buffSize, LPCTSTR pLocal, DWORD dwChars)
-{
-    *pWide = 0;
-
-    #ifdef UNICODE
-    wcsncpy_s(pWide, buffSize, pLocal, dwChars);
-    #else
-    MultiByteToWideChar( CP_ACP, 
-                        0, 
-                        pLocal, 
-                        -1,
-                        pWide, 
-                        dwChars); 
-    #endif
-
-    return lstrlenW(pWide);
-}
-

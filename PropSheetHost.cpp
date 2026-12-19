@@ -22,6 +22,34 @@
 #include "stdafx.h"
 #include <stddef.h>
 #include <lm.h>
+#include <cstdio>
+extern bool g_traceEnabled;
+
+static void TraceHost(const wchar_t* step, DWORD code = 0)
+{
+    if (!g_traceEnabled) return;
+    const DWORD saved = GetLastError();
+    wchar_t folder[MAX_PATH+1] = {}, file[MAX_PATH+80] = {};
+    DWORD n = GetTempPathW(MAX_PATH+1, folder);
+    if (n && n <= MAX_PATH)
+    {
+        swprintf_s(file, L"%lsPropSheetHost-%lu.log", folder, GetCurrentProcessId());
+        HANDLE h = CreateFileW(file, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            char line[2048] = {};
+            int len = sprintf_s(line, "%lu [%lu] %ls (0x%08lX)\r\n",
+                                GetTickCount(), GetCurrentProcessId(), step, code);
+            DWORD written = 0;
+            if (len > 0) WriteFile(h, line, (DWORD)len, &written, NULL);
+            FlushFileBuffers(h);
+            CloseHandle(h);
+        }
+    }
+    SetLastError(saved);
+}
+
 #include <dsgetdc.h>
 #pragma comment(lib, "Netapi32.lib")
 
@@ -72,7 +100,7 @@ static DWORD ResolveLdapDC(std::wstring& path)
     if (info) NetApiBufferFree(info);
     if (host.compare(0, 2, L"\\\\") == 0) host.erase(0, 2);
     if (host.empty()) return ERROR_NO_SUCH_DOMAIN;
-    wprintf(L"Auto DC: %ls -> %ls\\n", domain.c_str(), host.c_str());
+    if (g_traceEnabled) wprintf(L"Auto DC: %ls -> %ls\n", domain.c_str(), host.c_str());
     path = L"LDAP://" + host + L"/" + path.substr(7);
     return ERROR_SUCCESS;
 }
@@ -126,6 +154,7 @@ HRESULT CPropSheetHost::SetObject(LPCWSTR pwszADsPath)
     CComPtr<IADs> spADsTemp;
     if (!pwszADsPath) return E_INVALIDARG;
     std::wstring path(pwszADsPath);
+    TraceHost(L"SetObject: resolving DC");
     const DWORD dcError = ResolveLdapDC(path);
     if (dcError != ERROR_SUCCESS)
     {
@@ -135,12 +164,14 @@ HRESULT CPropSheetHost::SetObject(LPCWSTR pwszADsPath)
         MessageBoxW(m_hwndParent, msg, L"PropSheetHost - Auto DC", MB_ICONERROR);
         return HRESULT_FROM_WIN32(dcError);
     }
+    TraceHost(L"ADsGetObject");
     HRESULT hr = ADsGetObject(path.c_str(), IID_IADs, (LPVOID*)&spADsTemp);
     if(FAILED(hr))
     {
         return hr;
     }
 
+    TraceHost(L"Bound");
     return SetObject(spADsTemp);
 }
 
@@ -171,6 +202,7 @@ void CPropSheetHost::Run()
     }
 
     // Create the hidden window.
+    TraceHost(L"CreateHiddenWindow");
     m_hwndHidden = _CreateHiddenWindow();
     if(!m_hwndHidden)
     {
@@ -263,11 +295,12 @@ LRESULT CALLBACK CPropSheetHost::_HiddenWindowProc( HWND hWnd,
         break;
 
     case WM_ADSPROP_NOTIFY_CHANGE:
-        OutputDebugString(TEXT("WM_ADSPROP_NOTIFY_CHANGE\n"));
+        if (g_traceEnabled) OutputDebugString(TEXT("WM_ADSPROP_NOTIFY_CHANGE\n"));
         break;
 
     case WM_DSA_SHEET_CREATE_NOTIFY:
         {
+            TraceHost(L"Secondary notification");
             PDSA_SEC_PAGE_INFO pSecPageInfo;
             
             // Extract the secondary sheet information from the wParam.
@@ -286,6 +319,7 @@ LRESULT CALLBACK CPropSheetHost::_HiddenWindowProc( HWND hWnd,
             The receiver of the  message must free the DSA_SEC_PAGE_INFO 
             structure when it is no longer needed.
             */
+            TraceHost(L"Free secondary data");
             LocalFree(pSecPageInfo);
         }
         return 0;
@@ -293,7 +327,7 @@ LRESULT CALLBACK CPropSheetHost::_HiddenWindowProc( HWND hWnd,
     case WM_DSA_SHEET_CLOSE_NOTIFY:
         if(PROP_SHEET_HOST_ID == wParam)
         {
-            OutputDebugString(TEXT("PROP_SHEET_HOST_ID\n"));
+            if (g_traceEnabled) OutputDebugString(TEXT("PROP_SHEET_HOST_ID\n"));
         }
         return 0;
 
@@ -330,7 +364,7 @@ static void ReportAttributeStep(const wchar_t* step, HRESULT result)
     if (!g_attributeOnly) return;
     wchar_t buffer[256];
     swprintf_s(buffer, L"%ls: 0x%08lX", step, (unsigned long)result);
-    wprintf(L"%ls\n", buffer);
+    if (g_traceEnabled) wprintf(L"%ls\n", buffer);
     if (FAILED(result)) MessageBoxW(NULL, buffer, L"Attribute Editor", MB_ICONERROR);
 }
 
@@ -398,6 +432,7 @@ void CPropSheetHost::_CreatePropertySheet()
     
     HRESULT hr;
 
+    TraceHost(L"AddPages");
     hr = _AddPagesForObject(m_spADObject);
     if(FAILED(hr))
     {
@@ -447,10 +482,12 @@ void CPropSheetHost::_CreatePropertySheet()
     psh.pfnCallback      = NULL;
 
     // Display the property sheet.
+    TraceHost(L"Opening property sheet");
     if (PropertySheet(&psh) == -1 && g_attributeOnly)
         MessageBoxW(NULL, L"PropertySheet failed.", L"Attribute Editor", MB_ICONERROR);
 
     // Remove all page handles from the array.
+    TraceHost(L"Property sheet returned");
     m_rgPageHandles.RemoveAll();
 }
 
@@ -465,7 +502,7 @@ BOOL CALLBACK CPropSheetHost::_AddPagesCallback(HPROPSHEETPAGE hPage, LPARAM lPa
     CPropSheetHost *pThis = (CPropSheetHost*)lParam;
     
     BOOL accepted = pThis->m_rgPageHandles.Add(hPage);
-    if (g_attributeOnly) wprintf(L"Page callback: accepted=%d\n", accepted);
+    if (g_traceEnabled) wprintf(L"Page callback: accepted=%d\n", accepted);
     if (!accepted) return FALSE;
 
     return TRUE;
@@ -540,49 +577,131 @@ HRESULT CPropSheetHost::_ExtractSecPageInfo(WPARAM wParam, PDSA_SEC_PAGE_INFO *p
 
 ***************************************************************************/
 
-static bool ReadSecondaryPath(const DSA_SEC_PAGE_INFO* info, size_t bytes, std::wstring& path)
+// Isolate the notification decoder while diagnosing the Release-only failure.
+#ifdef _MSC_VER
+#pragma optimize("", off)
+#endif
+static bool ReadSecondaryPath(const void* block, size_t bytes,
+                              std::wstring& path, std::wstring& report)
 {
-    if (!info || bytes < sizeof(*info)) return false;
-    const DSOBJECTNAMES& names = info->dsObjectNames;
-    const size_t available = bytes - offsetof(DSA_SEC_PAGE_INFO, dsObjectNames);
-    if (!names.cItems || names.cItems > (available - offsetof(DSOBJECTNAMES, aObjects)) / sizeof(DSOBJECT))
-        return false;
+    path.clear();
+    report = L"Linked object: invalid notification size";
+    if (!block || bytes < sizeof(DSA_SEC_PAGE_INFO) || bytes > 1024*1024) return false;
+
+    // Snapshot the variable-length allocation. Only the fixed header is a struct.
+    std::vector<BYTE> raw(bytes);
+    memcpy(raw.data(), block, bytes);
+    DSA_SEC_PAGE_INFO header = {};
+    memcpy(&header, raw.data(), sizeof(header));
+    const DSOBJECTNAMES& names = header.dsObjectNames;
+    const size_t base = offsetof(DSA_SEC_PAGE_INFO, dsObjectNames)
+                      + offsetof(DSOBJECTNAMES, aObjects);
     const size_t offset = names.aObjects[0].offsetName;
-    if (offset < offsetof(DSOBJECTNAMES, aObjects) + names.cItems * sizeof(DSOBJECT)
-        || offset >= available || offset % sizeof(WCHAR)) return false;
-    const WCHAR* name = reinterpret_cast<const WCHAR*>(
-        reinterpret_cast<const BYTE*>(&names) + offset);
-    const WCHAR* end = wmemchr(name, 0, (available - offset) / sizeof(WCHAR));
-    if (!end || end == name) return false;
-    path.assign(name, end);
-    if (!_wcsnicmp(name, L"LDAP://", 7) || !_wcsnicmp(name, L"GC://", 5))
-        return true;
-    const size_t eq = path.find(L'=');
-    if (!eq || eq == std::wstring::npos || path.find_first_of(L"/:") < eq) return false;
-    path.insert(0, L"LDAP://");
+    const size_t cls = names.aObjects[0].offsetClass;
+    report = L"Linked object: bytes=" + std::to_wstring(bytes)
+           + L", count=" + std::to_wstring(names.cItems)
+           + L", DSOBJECT=" + std::to_wstring(base)
+           + L", name=" + std::to_wstring(offset)
+           + L", class=" + std::to_wstring(cls);
+    if (names.cItems != 1 || offset < sizeof(DSOBJECT) ||
+        offset >= bytes-base || offset % sizeof(WCHAR)) {
+        report += L" (invalid object or offset)";
+        return false;
+    }
+
+    // Member Of uses the start of the first DSOBJECT for this notification.
+    const size_t start = base + offset;
+    size_t limit = bytes;
+    if (cls > offset && cls < bytes-base) limit = base + cls;
+    const size_t chars = (limit-start)/sizeof(WCHAR);
+    report += L", start=" + std::to_wstring(start);
+    if (!chars) return false;
+    std::vector<WCHAR> text(chars);
+    memcpy(text.data(), raw.data()+start, chars*sizeof(WCHAR));
+    size_t len = 0;
+    while (len < chars && text[len]) ++len;
+    if (!len || len == chars) {
+        report += L" (missing name or terminator)";
+        return false;
+    }
+    std::wstring value(text.data(),len);
+    std::wstring prefix = L"LDAP://";
+    if (!_wcsnicmp(value.c_str(),L"LDAP://",7)) value.erase(0,7);
+    else if (!_wcsnicmp(value.c_str(),L"GC://",5)) { prefix=L"GC://"; value.erase(0,5); }
+    const size_t eq = value.find(L'=');
+    const size_t slash = value.find(L'/');
+    const size_t dn = slash < eq ? slash+1 : 0;
+    if (eq == std::wstring::npos || eq <= dn || eq+1 >= value.size() ||
+        (dn && (!slash || value.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:") != slash)) ||
+        value.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-",dn) != eq) {
+        report += L" (unrecognized path)";
+        return false;
+    }
+    path = prefix + value;
+    report += L" (valid)";
     return true;
+}
+#ifdef _MSC_VER
+#pragma optimize("", on)
+#endif
+
+// Quote one Windows CRT argument, including embedded quotes and trailing slashes.
+static std::wstring QuoteArg(const std::wstring& value)
+{
+    std::wstring arg = L"\"";
+    size_t slashes = 0;
+    for (wchar_t c : value)
+    {
+        if (c == L'\\') { ++slashes; continue; }
+        arg.append(c == L'"' ? 2*slashes+1 : slashes, L'\\');
+        slashes = 0;
+        arg += c;
+    }
+    arg.append(2*slashes, L'\\');
+    return arg + L"\"";
+}
+
+static DWORD OpenSeparateHost(const std::wstring& path)
+{
+    std::vector<WCHAR> exe(32768);
+    DWORD n = GetModuleFileNameW(NULL, exe.data(), (DWORD)exe.size());
+    if (!n) return GetLastError();
+    if (n >= exe.size()) return ERROR_INSUFFICIENT_BUFFER;
+    std::wstring args = QuoteArg(exe.data()) + L" " + QuoteArg(path);
+    if (g_traceEnabled) args += L" /debug";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.data(), &args[0], NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &pi)) return GetLastError();
+    TraceHost(L"Child started, PID", pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return ERROR_SUCCESS;
 }
 
 void CPropSheetHost::_CreateSecondaryPropertySheet(DSA_SEC_PAGE_INFO* info)
 {
     std::wstring path;
-    if (!ReadSecondaryPath(info, LocalSize(reinterpret_cast<HLOCAL>(info)), path))
+    std::wstring report;
+    TraceHost(L"Before LocalSize");
+    const SIZE_T bytes = LocalSize(reinterpret_cast<HLOCAL>(info));
+    TraceHost(L"Before path validation, bytes", (DWORD)bytes);
+    const bool ok = ReadSecondaryPath(info, bytes, path, report);
+    TraceHost(report.c_str());
+    if (g_traceEnabled) wprintf(L"%ls\n", report.c_str());
+    if (!ok)
     {
-        MessageBoxW(m_hwndParent, L"Invalid secondary object data (DSOBJECTNAMES).",
-                    L"PropSheetHost", MB_ICONERROR);
+        MessageBoxW(m_hwndParent, g_traceEnabled ? report.c_str() : L"Could not read the linked object. Run with /debug for details.", L"PropSheetHost - linked object", MB_ICONERROR);
         return;
     }
-    HWND owner = info->hwndParentSheet;
-    CPropSheetHost* child = new CPropSheetHost(m_hInst, owner);
-    child->AddRef();
-    HRESULT hr = child->SetObject(path.c_str());
-    if (SUCCEEDED(hr))
-        child->Run();
-    else
+    TraceHost(L"Launching separate host");
+    DWORD error = OpenSeparateHost(path);
+    if (error != ERROR_SUCCESS)
     {
+        TraceHost(L"CreateProcess failed", error);
         WCHAR msg[160] = {};
-        swprintf_s(msg, L"Could not open the linked AD object (0x%08lX).", (unsigned long)hr);
-        MessageBoxW(owner, msg, L"PropSheetHost", MB_ICONERROR);
+        swprintf_s(msg, L"Could not launch group dialog (Windows error %lu).", error);
+        MessageBoxW(m_hwndParent, msg, L"PropSheetHost", MB_ICONERROR);
     }
-    child->Release();
 }

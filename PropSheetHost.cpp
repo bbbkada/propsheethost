@@ -20,6 +20,63 @@
 //***************************************************************************
 
 #include "stdafx.h"
+#include <stddef.h>
+#include <lm.h>
+#include <dsgetdc.h>
+#pragma comment(lib, "Netapi32.lib")
+
+// Extract only trailing DC components. Keep the original DN byte-for-byte.
+static std::wstring DomainForServerlessDN(const std::wstring& path)
+{
+    if (_wcsnicmp(path.c_str(), L"LDAP://", 7) != 0) return L"";
+    const size_t first = path.find_first_of(L"/=", 7);
+    if (first == std::wstring::npos || path[first] != L'=' || path[7] == L'<')
+        return L"";
+
+    std::wstring domain;
+    size_t start = 7;
+    bool quoted = false;
+    for (size_t i = start; i <= path.size(); ++i)
+    {
+        if (i < path.size())
+        {
+            if (path[i] == L'\\') { ++i; continue; }
+            if (path[i] == L'"') quoted = !quoted;
+            if (quoted || path[i] != L',') continue;
+        }
+        while (start < i && path[start] == L' ') ++start;
+        if (i > start + 3 && !_wcsnicmp(path.c_str()+start, L"DC=", 3))
+        {
+            const std::wstring label = path.substr(start+3, i-start-3);
+            if (label.find_first_of(L"/\\,:=+ \"") != std::wstring::npos) return L"";
+            if (!domain.empty()) domain += L".";
+            domain += label;
+        }
+        else domain.clear();
+        start = i+1;
+    }
+    return domain;
+}
+
+static DWORD ResolveLdapDC(std::wstring& path)
+{
+    const std::wstring domain = DomainForServerlessDN(path);
+    if (domain.empty()) return ERROR_SUCCESS;
+
+    PDOMAIN_CONTROLLER_INFOW info = NULL;
+    DWORD status = DsGetDcNameW(NULL, domain.c_str(), NULL, NULL,
+        DS_DIRECTORY_SERVICE_REQUIRED | DS_WRITABLE_REQUIRED |
+        DS_IS_DNS_NAME | DS_RETURN_DNS_NAME, &info);
+    if (status != ERROR_SUCCESS) return status;
+    std::wstring host = info && info->DomainControllerName ? info->DomainControllerName : L"";
+    if (info) NetApiBufferFree(info);
+    if (host.compare(0, 2, L"\\\\") == 0) host.erase(0, 2);
+    if (host.empty()) return ERROR_NO_SUCH_DOMAIN;
+    wprintf(L"Auto DC: %ls -> %ls\\n", domain.c_str(), host.c_str());
+    path = L"LDAP://" + host + L"/" + path.substr(7);
+    return ERROR_SUCCESS;
+}
+
 
 /***************************************************************************
 
@@ -67,7 +124,18 @@ CPropSheetHost::~CPropSheetHost()
 HRESULT CPropSheetHost::SetObject(LPCWSTR pwszADsPath)
 {
     CComPtr<IADs> spADsTemp;
-    HRESULT hr = ADsGetObject(pwszADsPath, IID_IADs, (LPVOID*)&spADsTemp);
+    if (!pwszADsPath) return E_INVALIDARG;
+    std::wstring path(pwszADsPath);
+    const DWORD dcError = ResolveLdapDC(path);
+    if (dcError != ERROR_SUCCESS)
+    {
+        WCHAR msg[512] = {};
+        swprintf_s(msg, L"Could not locate a writable domain controller for %ls (Windows error %lu).",
+                   DomainForServerlessDN(path).c_str(), dcError);
+        MessageBoxW(m_hwndParent, msg, L"PropSheetHost - Auto DC", MB_ICONERROR);
+        return HRESULT_FROM_WIN32(dcError);
+    }
+    HRESULT hr = ADsGetObject(path.c_str(), IID_IADs, (LPVOID*)&spADsTemp);
     if(FAILED(hr))
     {
         return hr;
@@ -184,7 +252,7 @@ LRESULT CALLBACK CPropSheetHost::_HiddenWindowProc( HWND hWnd,
         {
             LPCREATESTRUCT lpcs = (LPCREATESTRUCT)lParam;
             pThis = (CPropSheetHost*)(lpcs->lpCreateParams);
-            ::SetWindowLongPtr(hWnd, VIEW_POINTER_OFFSET, (LONG)(LONG_PTR)pThis);
+            ::SetWindowLongPtr(hWnd, VIEW_POINTER_OFFSET, reinterpret_cast<LONG_PTR>(pThis));
         }
         break;
 
@@ -203,7 +271,7 @@ LRESULT CALLBACK CPropSheetHost::_HiddenWindowProc( HWND hWnd,
             PDSA_SEC_PAGE_INFO pSecPageInfo;
             
             // Extract the secondary sheet information from the wParam.
-            if(S_OK == pThis->_ExtractSecPageInfo(wParam, &pSecPageInfo))
+            if(pThis && S_OK == pThis->_ExtractSecPageInfo(wParam, &pSecPageInfo))
             {
                 // Create a secondary property sheet.
                 pThis->_CreateSecondaryPropertySheet(pSecPageInfo);
@@ -255,6 +323,17 @@ LRESULT CALLBACK CPropSheetHost::_HiddenWindowProc( HWND hWnd,
 
 ***************************************************************************/
 
+extern bool g_attributeOnly;
+
+static void ReportAttributeStep(const wchar_t* step, HRESULT result)
+{
+    if (!g_attributeOnly) return;
+    wchar_t buffer[256];
+    swprintf_s(buffer, L"%ls: 0x%08lX", step, (unsigned long)result);
+    wprintf(L"%ls\n", buffer);
+    if (FAILED(result)) MessageBoxW(NULL, buffer, L"Attribute Editor", MB_ICONERROR);
+}
+
 HRESULT CPropSheetHost::_AddPagesForObject(IADs *padsObject)
 {
     HRESULT hr;
@@ -269,7 +348,10 @@ HRESULT CPropSheetHost::_AddPagesForObject(IADs *padsObject)
 
     // Create the DS property pages object.
     CComPtr<IShellExtInit> spExtInit;
-    hr = spExtInit.CoCreateInstance(CLSID_DsPropertyPages);
+    // Isolate the Attribute Editor extension to avoid loading it twice.
+    static const CLSID editor = {0xc7436f12,0xa27f,0x4cab,{0xaa,0xca,0x2b,0xd2,0x7e,0xd1,0xb7,0x73}};
+    hr = spExtInit.CoCreateInstance(g_attributeOnly ? editor : CLSID_DsPropertyPages);
+    ReportAttributeStep(L"CoCreateInstance", hr);
     if(FAILED(hr))
     {
         return hr;
@@ -277,6 +359,7 @@ HRESULT CPropSheetHost::_AddPagesForObject(IADs *padsObject)
 
     // Initialize the  DS property pages object.
     hr = spExtInit->Initialize(NULL, spDataObject, NULL);
+    ReportAttributeStep(L"Initialize", hr);
     if(FAILED(hr))
     {
         return hr;
@@ -284,12 +367,14 @@ HRESULT CPropSheetHost::_AddPagesForObject(IADs *padsObject)
 
     CComPtr<IShellPropSheetExt> spPropSheet;
     hr = spExtInit->QueryInterface(IID_IShellPropSheetExt, (LPVOID*)&spPropSheet);
+    ReportAttributeStep(L"QueryInterface(IShellPropSheetExt)", hr);
     if(FAILED(hr))
     {
         return hr;
     }
 
     hr = spPropSheet->AddPages(_AddPagesCallback, (LPARAM)this);
+    ReportAttributeStep(L"AddPages", hr);
     if(FAILED(hr))
     {
         return hr;
@@ -325,6 +410,7 @@ void CPropSheetHost::_CreatePropertySheet()
     */
     if(m_rgPageHandles.GetSize() == 0)
     {
+        if (g_attributeOnly) MessageBoxW(NULL, L"AddPages returned no pages.", L"Attribute Editor", MB_ICONWARNING);
         return;
     }
 
@@ -361,7 +447,8 @@ void CPropSheetHost::_CreatePropertySheet()
     psh.pfnCallback      = NULL;
 
     // Display the property sheet.
-    PropertySheet(&psh);
+    if (PropertySheet(&psh) == -1 && g_attributeOnly)
+        MessageBoxW(NULL, L"PropertySheet failed.", L"Attribute Editor", MB_ICONERROR);
 
     // Remove all page handles from the array.
     m_rgPageHandles.RemoveAll();
@@ -377,7 +464,9 @@ BOOL CALLBACK CPropSheetHost::_AddPagesCallback(HPROPSHEETPAGE hPage, LPARAM lPa
 {
     CPropSheetHost *pThis = (CPropSheetHost*)lParam;
     
-    pThis->m_rgPageHandles.Add(hPage);
+    BOOL accepted = pThis->m_rgPageHandles.Add(hPage);
+    if (g_attributeOnly) wprintf(L"Page callback: accepted=%d\n", accepted);
+    if (!accepted) return FALSE;
 
     return TRUE;
 }
@@ -451,36 +540,49 @@ HRESULT CPropSheetHost::_ExtractSecPageInfo(WPARAM wParam, PDSA_SEC_PAGE_INFO *p
 
 ***************************************************************************/
 
-void CPropSheetHost::_CreateSecondaryPropertySheet(DSA_SEC_PAGE_INFO *pDSASecPageInfo)
+static bool ReadSecondaryPath(const DSA_SEC_PAGE_INFO* info, size_t bytes, std::wstring& path)
 {
-    LPDSOBJECT pdsObject = &pDSASecPageInfo->dsObjectNames.aObjects[0];
-    
-    LPWSTR pwszTitle = (LPWSTR)((LPBYTE)pDSASecPageInfo + pDSASecPageInfo->offsetTitle);
-    LPWSTR pwszClass = (LPWSTR)((LPBYTE)pdsObject + pdsObject->offsetClass);
-
-    // Create a new property sheet host object.
-    CPropSheetHost *pSecondarySheet = new CPropSheetHost(m_hInst, pDSASecPageInfo->hwndParentSheet);
-    if(!pSecondarySheet)
-    {
-        return;
-    }
-
-    // Hold a reference count for the CPropSheetHost object.
-    pSecondarySheet->AddRef();
-
-    // Build the ADsPath of the object to create the property sheet for.
-    LPWSTR pwszName = (LPWSTR)((LPBYTE)pdsObject + pdsObject->offsetName);
-    CComBSTR sbstrTemp = "LDAP://";
-    sbstrTemp += pwszName;
-    pSecondarySheet->SetObject(sbstrTemp);
-
-    pSecondarySheet->Run();
-
-    /*
-    Release the CPropSheetHost object. Other components may still hold a 
-    reference to the object, so this cannot just be deleted here. Let the object 
-    delete itself when all references are released.
-    */
-    pSecondarySheet->Release();
+    if (!info || bytes < sizeof(*info)) return false;
+    const DSOBJECTNAMES& names = info->dsObjectNames;
+    const size_t available = bytes - offsetof(DSA_SEC_PAGE_INFO, dsObjectNames);
+    if (!names.cItems || names.cItems > (available - offsetof(DSOBJECTNAMES, aObjects)) / sizeof(DSOBJECT))
+        return false;
+    const size_t offset = names.aObjects[0].offsetName;
+    if (offset < offsetof(DSOBJECTNAMES, aObjects) + names.cItems * sizeof(DSOBJECT)
+        || offset >= available || offset % sizeof(WCHAR)) return false;
+    const WCHAR* name = reinterpret_cast<const WCHAR*>(
+        reinterpret_cast<const BYTE*>(&names) + offset);
+    const WCHAR* end = wmemchr(name, 0, (available - offset) / sizeof(WCHAR));
+    if (!end || end == name) return false;
+    path.assign(name, end);
+    if (!_wcsnicmp(name, L"LDAP://", 7) || !_wcsnicmp(name, L"GC://", 5))
+        return true;
+    const size_t eq = path.find(L'=');
+    if (!eq || eq == std::wstring::npos || path.find_first_of(L"/:") < eq) return false;
+    path.insert(0, L"LDAP://");
+    return true;
 }
 
+void CPropSheetHost::_CreateSecondaryPropertySheet(DSA_SEC_PAGE_INFO* info)
+{
+    std::wstring path;
+    if (!ReadSecondaryPath(info, LocalSize(reinterpret_cast<HLOCAL>(info)), path))
+    {
+        MessageBoxW(m_hwndParent, L"Invalid secondary object data (DSOBJECTNAMES).",
+                    L"PropSheetHost", MB_ICONERROR);
+        return;
+    }
+    HWND owner = info->hwndParentSheet;
+    CPropSheetHost* child = new CPropSheetHost(m_hInst, owner);
+    child->AddRef();
+    HRESULT hr = child->SetObject(path.c_str());
+    if (SUCCEEDED(hr))
+        child->Run();
+    else
+    {
+        WCHAR msg[160] = {};
+        swprintf_s(msg, L"Could not open the linked AD object (0x%08lX).", (unsigned long)hr);
+        MessageBoxW(owner, msg, L"PropSheetHost", MB_ICONERROR);
+    }
+    child->Release();
+}

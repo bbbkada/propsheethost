@@ -20,6 +20,43 @@
 //***************************************************************************
 
 #include "stdafx.h"
+extern bool g_attributeOnly;
+extern WCHAR g_testDC[256];
+// ADUC queries this independently of DSOBJECT.dwProviderFlags.
+static bool IsAdvancedViewFormat(CLIPFORMAT cf)
+{
+    static const UINT id = RegisterClipboardFormatW(L"DsAdminAdvancedViewClipFormat");
+    return id != 0 && cf == id;
+}
+
+static HRESULT GetAdvancedView(const FORMATETC* format, STGMEDIUM* medium)
+{
+    if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+    // Experimental payload: a Win32 BOOL, not a C++ bool.
+    HGLOBAL data = GlobalAlloc(GHND, sizeof(BOOL));
+    if (!data) return E_OUTOFMEMORY;
+    BOOL* value = static_cast<BOOL*>(GlobalLock(data));
+    if (!value)
+    {
+        GlobalFree(data);
+        return E_FAIL;
+    }
+    *value = TRUE;
+    GlobalUnlock(data);
+    medium->tymed = TYMED_HGLOBAL;
+    medium->hGlobal = data;
+    medium->pUnkForRelease = NULL;
+    return S_OK;
+}
+
+static void TraceFormat(LPCWSTR method, FORMATETC* f, HRESULT hr)
+{
+    if (!g_attributeOnly || !f) return;
+    WCHAR name[256] = {};
+    GetClipboardFormatNameW(f->cfFormat, name, 256);
+    wprintf(L"%ls %ls (%u), tymed=0x%lX -> 0x%08lX\n", method, name,
+        (unsigned)f->cfFormat, f->tymed, (unsigned long)hr);
+}
 
 ///////////////////////////////////////////////////////////////////////////
 //
@@ -53,6 +90,11 @@ STDMETHODIMP CPropSheetHost::QueryInterface(REFIID riid,
         return S_OK;
     }
 
+    if (g_attributeOnly) {
+        WCHAR id[48] = {};
+        StringFromGUID2(riid, id, 48);
+        wprintf(L"Unsupported interface %ls\n", id);
+    }
     return E_NOINTERFACE;
 }                                             
 
@@ -108,7 +150,11 @@ STDMETHODIMP CPropSheetHost::GetData(FORMATETC *pFormatEtc,
     
     HRESULT hr = DV_E_FORMATETC;
 
-    if(m_cfDSDispSpecOptions == pFormatEtc->cfFormat)
+    if (IsAdvancedViewFormat(pFormatEtc->cfFormat))
+    {
+        hr = GetAdvancedView(pFormatEtc, pStgMedium);
+    }
+    else if(m_cfDSDispSpecOptions == pFormatEtc->cfFormat)
     {
         hr = _GetDSDispSpecOption(pFormatEtc, pStgMedium);
     }
@@ -121,6 +167,7 @@ STDMETHODIMP CPropSheetHost::GetData(FORMATETC *pFormatEtc,
         hr = _GetDSPropSheetConfig(pFormatEtc, pStgMedium);
     }
 
+    TraceFormat(L"GetData", pFormatEtc, hr);
     return hr;
 }
 
@@ -136,6 +183,7 @@ STDMETHODIMP CPropSheetHost::GetData(FORMATETC *pFormatEtc,
 STDMETHODIMP CPropSheetHost::GetDataHere(FORMATETC *pFormatEtc, 
                                         STGMEDIUM *pStgMedium)
 {
+    TraceFormat(L"GetDataHere", pFormatEtc, E_NOTIMPL);
     return E_NOTIMPL;
 }
 
@@ -151,20 +199,14 @@ STDMETHODIMP CPropSheetHost::GetDataHere(FORMATETC *pFormatEtc,
 
 STDMETHODIMP CPropSheetHost::QueryGetData(FORMATETC *pFormatEtc)
 {
-    if(this->m_cfDSDispSpecOptions == pFormatEtc->cfFormat)
-    {
-        return S_OK;
-    }
-    else if(this->m_cfDSObjectNames == pFormatEtc->cfFormat)
-    {
-        return S_OK;
-    }
-    else if(this->m_cfDSPropSheetConfig == pFormatEtc->cfFormat)
-    {
-        return S_OK;
-    }
-    
-    return DV_E_FORMATETC;
+    if (!pFormatEtc) return E_INVALIDARG;
+    const auto cf = pFormatEtc->cfFormat;
+    HRESULT hr = (cf == m_cfDSDispSpecOptions || cf == m_cfDSObjectNames ||
+                  cf == m_cfDSPropSheetConfig) ? S_OK : DV_E_FORMATETC;
+    if (IsAdvancedViewFormat(cf))
+        hr = (pFormatEtc->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
+    TraceFormat(L"QueryGetData", pFormatEtc, hr);
+    return hr;
 }
 
 /**************************************************************************
@@ -188,6 +230,7 @@ STDMETHODIMP CPropSheetHost::GetCanonicalFormatEtc(LPFORMATETC pFEIn,
 STDMETHODIMP CPropSheetHost::EnumFormatEtc(DWORD dwDirection, 
                                           IEnumFORMATETC** ppEFE)
 {
+    if (g_attributeOnly) wprintf(L"EnumFormatEtc: E_NOTIMPL\n");
     return E_NOTIMPL;
 }
 
@@ -201,6 +244,7 @@ STDMETHODIMP CPropSheetHost::SetData(LPFORMATETC pFormatEtc,
                                     LPSTGMEDIUM pStgMedium, 
                                     BOOL fRelease)
 {
+    TraceFormat(L"SetData", pFormatEtc, E_NOTIMPL);
     return E_NOTIMPL;
 }
 
@@ -270,6 +314,9 @@ HRESULT CPropSheetHost::_GetDSDispSpecOption(FORMATETC *pFormatEtc,
     // Length of the prefix Unicode string, including the null terminator.
 	DWORD strBufferLenInChar = lstrlenW(pwszPrefix) + 1;
     dwBytes += strBufferLenInChar * sizeof(WCHAR);
+    const DWORD serverOffset = dwBytes;
+    const size_t serverChars = wcslen(g_testDC) + 1;
+    if (*g_testDC) dwBytes += (DWORD)(serverChars * sizeof(WCHAR));
 
     pStgMedium->pUnkForRelease = NULL;
     pStgMedium->tymed = TYMED_HGLOBAL;
@@ -288,6 +335,12 @@ HRESULT CPropSheetHost::_GetDSDispSpecOption(FORMATETC *pFormatEtc,
             pDispSpecOptions->offsetPassword = 0;
             pDispSpecOptions->offsetServer = 0;
             pDispSpecOptions->offsetServerConfigPath = 0;
+            if (*g_testDC) {
+                pDispSpecOptions->dwFlags = DSDSOF_HASUSERANDSERVERINFO;
+                pDispSpecOptions->offsetServer = serverOffset;
+                wcscpy_s((LPWSTR)((LPBYTE)pDispSpecOptions + serverOffset), serverChars, g_testDC);
+                wprintf(L"Display options: explicit server %ls\n", g_testDC);
+            }
             
             // Copy the prefix string.
             pwszTemp = (LPWSTR)((LPBYTE)pDispSpecOptions + dwPrefixOffset);
@@ -366,7 +419,7 @@ HRESULT CPropSheetHost::_GetDSObjectNames(FORMATETC *pFormatEtc,
 
             pObjectNames->clsidNamespace = GUID_NULL;
             pObjectNames->cItems = 1;
-            pObjectNames->aObjects[0].dwFlags = DSPROVIDER_ADVANCED;
+            pObjectNames->aObjects[0].dwFlags = 0; // Provider flags belong only in dwProviderFlags.
             pObjectNames->aObjects[0].dwProviderFlags = DSPROVIDER_ADVANCED;
             pObjectNames->aObjects[0].offsetName = (DWORD)dwNameOffset;
             pObjectNames->aObjects[0].offsetClass = (DWORD)dwClassOffset;

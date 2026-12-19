@@ -35,11 +35,33 @@ int LocalToWideChar(LPWSTR pWide, size_t buffSize, LPCTSTR pLocal, DWORD dwChars
 
 ***************************************************************************/
 
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+bool g_attributeOnly = false;
+WCHAR g_testDC[256] = {};
+
 int _tmain(int argc, _TCHAR* argv[])
 {
     TCHAR szTemp[MAX_ADSPATH_CHARS];
     LPWSTR pwszADsPath = NULL;
 
+    g_attributeOnly = argc == 3 && _tcsicmp(argv[2], TEXT("/attributes")) == 0;
+    if (argc == 3 && _tcsicmp(argv[2], TEXT("/attributes-dc")) == 0) {
+        g_attributeOnly = true;
+        LPWSTR path = GetCommandLineW();
+        int count = 0;
+        LPWSTR* args = CommandLineToArgvW(path, &count);
+        if (!args || count < 2) { if (args) LocalFree(args); return 2; }
+        LPCWSTR host = _wcsnicmp(args[1], L"LDAP://", 7) == 0 ? args[1]+7 : NULL;
+        LPCWSTR end = host ? wcschr(host, L'/') : NULL;
+        if (!end || end == host || end-host >= 256 || wcscspn(host,L"=,: ") < (size_t)(end-host)) {
+            LocalFree(args);
+            wprintf(L"Use LDAP://server.example.com/DN with /attributes-dc\n");
+            return 2;
+        }
+        wcsncpy_s(g_testDC, 256, host, end-host);
+        LocalFree(args);
+    }
     CoInitialize(NULL);
 
     if(argc < 2)
@@ -81,6 +103,7 @@ int _tmain(int argc, _TCHAR* argv[])
         hr = pHost->SetObject(pwszADsPath);
         if(FAILED(hr))
         {
+            if (g_attributeOnly) _tprintf(TEXT("SetObject failed: 0x%08lX\n"), (unsigned long)hr);
             goto ExitMain;
         }
 
